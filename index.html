@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Memory Allocation Simulator</title>
+<style>body{margin:0}</style>
+<script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react/18.3.1/umd/react.production.min.js"></script>
+<script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.3.1/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.9/babel.min.js"></script>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useMemo } = React;
+
+/* ---------- allocation logic (same algorithms as memory_alloc.c) ---------- */
+const STRATS = ["First Fit", "Best Fit", "Worst Fit", "Next Fit"];
+const COLORS = ["#2F6FDE", "#E0892B", "#8E4FD0", "#2E9E6B", "#D6455D", "#8F7D12"];
+const colorOf = (pid) => COLORS[(pid - 1) % COLORS.length];
+
+const initState = (total) => ({ blocks: [{ start: 0, size: total, pid: 0 }], last: 0 });
+
+function findHole(blocks, size, strat, last) {
+  const fits = (b) => b.pid === 0 && b.size >= size;
+  if (strat === 0) return blocks.findIndex(fits);
+  if (strat === 3) {
+    let s = blocks.findIndex((b) => b.start >= last);
+    if (s < 0) s = 0;
+    for (let k = 0; k < blocks.length; k++) {
+      const i = (s + k) % blocks.length;
+      if (fits(blocks[i])) return i;
+    }
+    return -1;
+  }
+  let idx = -1;
+  blocks.forEach((b, i) => {
+    if (!fits(b)) return;
+    if (idx === -1 || (strat === 1 && b.size < blocks[idx].size) || (strat === 2 && b.size > blocks[idx].size)) idx = i;
+  });
+  return idx;
+}
+
+function allocate(st, pid, size, strat) {
+  const i = findHole(st.blocks, size, strat, st.last);
+  if (i < 0) return null;
+  const h = st.blocks[i];
+  const parts = [{ start: h.start, size, pid }];
+  if (h.size > size) parts.push({ start: h.start + size, size: h.size - size, pid: 0 });
+  const blocks = [...st.blocks];
+  blocks.splice(i, 1, ...parts);
+  return { blocks, last: h.start + size };
+}
+
+function release(st, pid) {
+  const merged = [];
+  for (const b of st.blocks) {
+    const x = b.pid === pid ? { ...b, pid: 0 } : { ...b };
+    const p = merged[merged.length - 1];
+    if (p && p.pid === 0 && x.pid === 0) p.size += x.size;
+    else merged.push(x);
+  }
+  return { ...st, blocks: merged };
+}
+
+function compact(st, total) {
+  let pos = 0;
+  const blocks = st.blocks.filter((b) => b.pid).map((b) => {
+    const nb = { ...b, start: pos };
+    pos += b.size;
+    return nb;
+  });
+  if (pos < total) blocks.push({ start: pos, size: total - pos, pid: 0 });
+  return { blocks, last: 0 };
+}
+
+function getStats(blocks, total) {
+  let used = 0, holes = 0, largest = 0;
+  blocks.forEach((b) => {
+    if (b.pid) used += b.size;
+    else { holes++; largest = Math.max(largest, b.size); }
+  });
+  const free = total - used;
+  return { used, free, holes, largest, util: (100 * used) / total, ext: free ? (100 * (free - largest)) / free : 0 };
+}
+
+function runCompare(total, reqs) {
+  return STRATS.map((name, s) => {
+    let st = initState(total), ok = 0, fail = 0;
+    const attempt = (pid, sz) => {
+      const r = allocate(st, pid, sz, s);
+      if (r) { st = r; ok++; } else fail++;
+    };
+    reqs.forEach((sz, i) => attempt(i + 1, sz));
+    reqs.forEach((_, i) => { if (i % 2 === 0) st = release(st, i + 1); });
+    reqs.forEach((sz, i) => attempt(100 + i + 1, sz));
+    return { name, ok, fail, ...getStats(st.blocks, total) };
+  });
+}
+
+/* ---------- styles ---------- */
+const CSS = `
+.ma{--bg:#EDF0F3;--panel:#fff;--ink:#1B2733;--muted:#5B6875;--line:#CBD3DB;--bad:#B3261E;
+  font-family:"Segoe UI",system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--ink);min-height:100vh;padding:24px;box-sizing:border-box}
+.ma *{box-sizing:border-box}
+.ma h1{font-size:26px;margin:0 0 4px;font-weight:700;letter-spacing:-.01em}
+.ma .sub{color:var(--muted);margin:0 0 20px;font-size:15px}
+.ma .mono{font-family:ui-monospace,"Cascadia Mono",Consolas,monospace}
+.ma .bar{display:flex;flex-wrap:wrap;gap:12px 24px;align-items:center;margin-bottom:20px}
+.ma .seg{display:inline-flex;border:1px solid var(--ink);border-radius:6px;overflow:hidden}
+.ma .seg button{border:0;background:var(--panel);color:var(--ink);padding:8px 14px;font:inherit;font-size:14px;cursor:pointer;border-right:1px solid var(--line)}
+.ma .seg button:last-child{border-right:0}
+.ma .seg button[aria-pressed="true"],.ma .seg button[aria-selected="true"]{background:var(--ink);color:#fff}
+.ma button:focus-visible,.ma input:focus-visible,.ma textarea:focus-visible{outline:3px solid #2F6FDE;outline-offset:2px}
+.ma .grid{display:grid;grid-template-columns:280px 1fr;gap:20px;align-items:start}
+.ma .panel{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:16px}
+.ma h2{font-size:16px;margin:0 0 12px;font-weight:650}
+.ma label{display:block;font-size:13px;color:var(--muted);margin-bottom:4px}
+.ma input,.ma textarea{width:100%;font:inherit;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:#fff;color:var(--ink)}
+.ma .row{display:flex;gap:8px;margin-bottom:12px}
+.ma .btn{font:inherit;font-size:14px;padding:8px 14px;border-radius:6px;border:1px solid var(--ink);background:var(--panel);color:var(--ink);cursor:pointer}
+.ma .btn.pri{background:var(--ink);color:#fff}
+.ma .btn.sm{padding:3px 10px;font-size:13px}
+.ma .stack{display:flex;flex-direction:column;gap:8px}
+.ma .note{font-size:14px;margin:12px 0 0;min-height:40px}
+.ma .note.err{color:var(--bad)}
+.ma .strip{position:relative;display:flex;height:88px;border:2px solid var(--ink);border-radius:4px;overflow:hidden;background:#fff}
+.ma .blk{display:flex;flex-direction:column;align-items:center;justify-content:center;color:#fff;font-size:13px;line-height:1.25;overflow:hidden;border-right:1px solid rgba(255,255,255,.7);min-width:0}
+.ma .blk.free{color:var(--muted);background:repeating-linear-gradient(45deg,#DFE4EA,#DFE4EA 6px,#EEF1F4 6px,#EEF1F4 12px);border-right:1px solid var(--line)}
+.ma .ticks{position:relative;height:22px;margin:6px 2px 0;font-size:12px;color:var(--muted)}
+.ma .ticks span{position:absolute;transform:translateX(-50%);white-space:nowrap}
+.ma .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:12px;margin:16px 0}
+.ma .stat b{display:block;font-size:22px;font-weight:700}
+.ma .stat span{font-size:13px;color:var(--muted)}
+.ma table{width:100%;border-collapse:collapse;font-size:14px}
+.ma th{text-align:left;font-weight:600;color:var(--muted);font-size:13px;padding:6px 8px;border-bottom:1px solid var(--ink)}
+.ma td{padding:6px 8px;border-bottom:1px solid var(--line)}
+.ma .dot{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px}
+.ma .log{margin:0;padding:0;list-style:none;font-size:13px;color:var(--muted);max-height:150px;overflow:auto}
+.ma .log li{padding:3px 0;border-bottom:1px dotted var(--line)}
+.ma .best td{font-weight:650;background:#EAF4EE}
+.ma .gap{display:flex;flex-direction:column;gap:16px}
+@media (max-width:820px){.ma{padding:14px}.ma .grid{grid-template-columns:1fr}.ma .strip{height:72px}}
+`;
+
+/* ---------- component ---------- */
+function App() {
+  const [total, setTotal] = useState(1000);
+  const [totalIn, setTotalIn] = useState("1000");
+  const [st, setSt] = useState(() => initState(1000));
+  const [strat, setStrat] = useState(0);
+  const [nextPid, setNextPid] = useState(1);
+  const [sizeIn, setSizeIn] = useState("");
+  const [note, setNote] = useState({ err: false, text: "Enter a size in KB and choose Allocate." });
+  const [log, setLog] = useState([]);
+  const [tab, setTab] = useState("sim");
+  const [cmpIn, setCmpIn] = useState("212 417 112 426");
+  const [cmp, setCmp] = useState(null);
+
+  const stats = useMemo(() => getStats(st.blocks, total), [st, total]);
+  const say = (text, err = false) => {
+    setNote({ err, text });
+    setLog((l) => [text, ...l].slice(0, 30));
+  };
+
+  const doAlloc = () => {
+    const size = parseInt(sizeIn, 10);
+    if (!Number.isInteger(size) || size <= 0) return say("Enter a whole number greater than 0.", true);
+    const r = allocate(st, nextPid, size, strat);
+    if (!r) {
+      return say(
+        stats.free >= size
+          ? `P${nextPid} (${size} KB) failed: ${stats.free} KB is free in total, but the largest hole is ${stats.largest} KB. This is external fragmentation. Try Compact.`
+          : `P${nextPid} (${size} KB) failed: only ${stats.free} KB is free.`,
+        true
+      );
+    }
+    setSt(r);
+    say(`P${nextPid} (${size} KB) placed with ${STRATS[strat]}.`);
+    setNextPid(nextPid + 1);
+    setSizeIn("");
+  };
+  const doFree = (pid) => {
+    setSt(release(st, pid));
+    say(`P${pid} freed. Neighbouring holes merged.`);
+  };
+  const doCompact = () => {
+    setSt(compact(st, total));
+    say("Memory compacted. All free space is now one hole.");
+  };
+  const doReset = (t = total) => {
+    setSt(initState(t));
+    setNextPid(1);
+    setLog([]);
+    setNote({ err: false, text: "Memory reset." });
+  };
+  const applySize = () => {
+    const t = parseInt(totalIn, 10);
+    if (!Number.isInteger(t) || t < 50 || t > 100000) return say("Memory size must be between 50 and 100000 KB.", true);
+    setTotal(t);
+    doReset(t);
+    setCmp(null);
+  };
+  const loadExample = () => {
+    let s = initState(total);
+    [200, 100, 300, 150].forEach((sz, i) => { s = allocate(s, i + 1, sz, strat) || s; });
+    s = release(release(s, 2), 4);
+    setSt(s);
+    setNextPid(5);
+    setLog([]);
+    setNote({ err: false, text: "Example loaded: P1 to P4 allocated, then P2 and P4 freed. Try allocating 120 KB with different strategies." });
+  };
+  const doCompare = () => {
+    const reqs = cmpIn.split(/[\s,]+/).filter(Boolean).map(Number);
+    if (reqs.length < 1 || reqs.length > 20 || reqs.some((n) => !Number.isInteger(n) || n <= 0)) {
+      return setCmp({ error: "Enter 1 to 20 whole numbers greater than 0, separated by spaces or commas." });
+    }
+    const rows = runCompare(total, reqs);
+    const minFail = Math.min(...rows.map((r) => r.fail));
+    const minExt = Math.min(...rows.filter((r) => r.fail === minFail).map((r) => r.ext));
+    setCmp({ rows, best: (r) => r.fail === minFail && r.ext === minExt });
+  };
+
+  const ticks = [0, 0.25, 0.5, 0.75, 1].map((f) => Math.round(f * total));
+
+  return (
+    <div className="ma">
+      <style>{CSS}</style>
+      <h1>Memory Allocation Simulator</h1>
+      <p className="sub">Contiguous allocation with variable partitions: place, free, merge and compact blocks in {total} KB of memory.</p>
+
+      <div className="bar">
+        <div className="seg" role="tablist" aria-label="View">
+          <button role="tab" aria-selected={tab === "sim"} onClick={() => setTab("sim")}>Simulator</button>
+          <button role="tab" aria-selected={tab === "cmp"} onClick={() => setTab("cmp")}>Compare strategies</button>
+        </div>
+        {tab === "sim" && (
+          <div className="seg" role="group" aria-label="Allocation strategy">
+            {STRATS.map((n, i) => (
+              <button key={n} aria-pressed={strat === i} onClick={() => setStrat(i)}>{n}</button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {tab === "sim" ? (
+        <div className="grid">
+          <div className="gap">
+            <div className="panel">
+              <h2>Allocate a process</h2>
+              <label htmlFor="sz">Size of P{nextPid} (KB)</label>
+              <div className="row">
+                <input id="sz" className="mono" inputMode="numeric" value={sizeIn}
+                  onChange={(e) => setSizeIn(e.target.value)} onKeyDown={(e) => e.key === "Enter" && doAlloc()} />
+                <button className="btn pri" onClick={doAlloc}>Allocate</button>
+              </div>
+              <div className="stack">
+                <button className="btn" onClick={doCompact}>Compact memory</button>
+                <button className="btn" onClick={loadExample}>Load example</button>
+                <button className="btn" onClick={() => doReset()}>Reset memory</button>
+              </div>
+              <p className={"note" + (note.err ? " err" : "")} role="status" aria-live="polite">{note.text}</p>
+            </div>
+            <div className="panel">
+              <h2>Total memory</h2>
+              <label htmlFor="tot">Size (KB), resets memory</label>
+              <div className="row" style={{ marginBottom: 0 }}>
+                <input id="tot" className="mono" inputMode="numeric" value={totalIn}
+                  onChange={(e) => setTotalIn(e.target.value)} onKeyDown={(e) => e.key === "Enter" && applySize()} />
+                <button className="btn" onClick={applySize}>Set</button>
+              </div>
+            </div>
+          </div>
+
+          <div className="gap">
+            <div className="panel">
+              <h2>Memory map ({STRATS[strat]})</h2>
+              <div className="strip" role="img" aria-label={`Memory map with ${st.blocks.length} blocks`}>
+                {st.blocks.map((b) => {
+                  const pct = (100 * b.size) / total;
+                  return (
+                    <div key={b.start} className={"blk" + (b.pid ? "" : " free")}
+                      style={{ width: pct + "%", background: b.pid ? colorOf(b.pid) : undefined }}
+                      title={`${b.pid ? "P" + b.pid : "Free"}: ${b.start} to ${b.start + b.size - 1} (${b.size} KB)`}>
+                      {pct >= 4 && <strong>{b.pid ? "P" + b.pid : ""}</strong>}
+                      {pct >= 8 && <span className="mono">{b.size}</span>}
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="ticks mono" aria-hidden="true">
+                {ticks.map((t, i) => (
+                  <span key={i} style={{ left: i * 25 + "%", transform: i === 0 ? "none" : i === 4 ? "translateX(-100%)" : undefined }}>{t}</span>
+                ))}
+              </div>
+              <div className="stats">
+                <div className="stat"><b>{stats.util.toFixed(1)}%</b><span>Utilization</span></div>
+                <div className="stat"><b>{stats.free} KB</b><span>Free in total</span></div>
+                <div className="stat"><b>{stats.holes}</b><span>Holes</span></div>
+                <div className="stat"><b>{stats.largest} KB</b><span>Largest hole</span></div>
+                <div className="stat"><b>{stats.ext.toFixed(1)}%</b><span>External fragmentation</span></div>
+              </div>
+              <table>
+                <thead><tr><th>Block</th><th>Start</th><th>End</th><th>Size</th><th>Status</th><th></th></tr></thead>
+                <tbody className="mono">
+                  {st.blocks.map((b, i) => (
+                    <tr key={b.start}>
+                      <td>{i}</td><td>{b.start}</td><td>{b.start + b.size - 1}</td><td>{b.size}</td>
+                      <td>{b.pid ? (<><span className="dot" style={{ background: colorOf(b.pid) }} />P{b.pid}</>) : "Free"}</td>
+                      <td>{b.pid ? <button className="btn sm" onClick={() => doFree(b.pid)} aria-label={`Free P${b.pid}`}>Free</button> : null}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="panel">
+              <h2>Activity</h2>
+              {log.length === 0 ? <p className="note" style={{ margin: 0 }}>Actions you take will be listed here.</p> : (
+                <ul className="log">{log.map((l, i) => <li key={i}>{l}</li>)}</ul>
+              )}
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="panel">
+          <h2>Compare all four strategies on the same requests</h2>
+          <p className="note" style={{ margin: "0 0 12px" }}>
+            Each strategy starts with empty {total} KB memory: allocate every request, free every alternate process, then request the same sizes again.
+          </p>
+          <label htmlFor="req">Request sizes in KB (up to 20)</label>
+          <div className="row">
+            <input id="req" className="mono" value={cmpIn} onChange={(e) => setCmpIn(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && doCompare()} />
+            <button className="btn pri" onClick={doCompare}>Run comparison</button>
+          </div>
+          {cmp && cmp.error && <p className="note err" role="alert">{cmp.error}</p>}
+          {cmp && cmp.rows && (
+            <div style={{ overflowX: "auto" }}>
+              <table>
+                <thead><tr><th>Strategy</th><th>Placed</th><th>Failed</th><th>Holes</th><th>Largest hole</th><th>Utilization</th><th>Ext. fragmentation</th></tr></thead>
+                <tbody className="mono">
+                  {cmp.rows.map((r) => (
+                    <tr key={r.name} className={cmp.best(r) ? "best" : ""}>
+                      <td style={{ fontFamily: "inherit" }}>{r.name}{cmp.best(r) ? " (best)" : ""}</td>
+                      <td>{r.ok}</td><td>{r.fail}</td><td>{r.holes}</td><td>{r.largest} KB</td>
+                      <td>{r.util.toFixed(1)}%</td><td>{r.ext.toFixed(1)}%</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <p className="note" style={{ margin: "12px 0 0" }}>Best means the fewest failed requests, then the lowest external fragmentation. Strategies that tie are all marked.</p>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
